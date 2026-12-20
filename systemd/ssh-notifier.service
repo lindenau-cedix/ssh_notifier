@@ -1,0 +1,40 @@
+[Unit]
+Description=SSH login notifier (Telegram alerts for SSH connection attempts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sshnotifier
+Group=sshnotifier
+SupplementaryGroups=systemd-journal
+EnvironmentFile=-/etc/ssh-notifier/config.env
+ExecStart=/usr/local/bin/ssh-notifier run --config /etc/ssh-notifier/config.env
+Restart=always
+RestartSec=5
+
+# The service only reads the journal and talks to the Telegram API.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
