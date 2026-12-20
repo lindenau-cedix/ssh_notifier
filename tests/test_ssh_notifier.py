@@ -2,6 +2,7 @@
 """Unit tests for ssh_notifier (stdlib only, no network, no journal access)."""
 
 import importlib.util
+import os
 import pathlib
 import queue
 import sys
@@ -435,6 +436,71 @@ class NotifierTests(unittest.TestCase):
         notifier = sn.Notifier(cfg, client=None, dry_run=True)
         notifier.submit("failure", "nope")
         self.assertTrue(notifier.queue.empty())
+
+
+class JournalStallWatchdogTests(unittest.TestCase):
+    """journalctl --follow can go silent without exiting; the reader must recover."""
+
+    @staticmethod
+    def _calls(marker):
+        try:
+            with open(marker, encoding="utf-8") as fh:
+                return [line.strip() for line in fh if line.strip()]
+        except FileNotFoundError:
+            return []
+
+    def _install_fake_journalctl(self, tmp, marker, newest_age_seconds):
+        script = pathlib.Path(tmp) / "journalctl"
+        script.write_text(f"""#!/bin/sh
+case " $* " in
+  *" --lines=1 "*)
+    ts=$(( $(date +%s) - {int(newest_age_seconds)} ))
+    printf '{{"__CURSOR":"s=fake;i=1;b=fake;m=1;t=1;x=1","MESSAGE":"probe","SYSLOG_IDENTIFIER":"sshd","__REALTIME_TIMESTAMP":"%s000000"}}\\n' "$ts"
+    exit 0
+    ;;
+  *)
+    echo "$*" >> "{marker}"
+    exec sleep 3600
+    ;;
+esac
+""")
+        script.chmod(0o755)
+        return script
+
+    def _run_reader(self, newest_age_seconds, stall_seconds=1.0, wait=8.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = str(pathlib.Path(tmp) / "follow-calls")
+            self._install_fake_journalctl(tmp, marker, newest_age_seconds)
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = tmp + os.pathsep + old_path
+            reader = sn.JournalReader([], queue.Queue(), None, stall_seconds)
+            try:
+                reader.start()
+                deadline = time.time() + wait
+                while time.time() < deadline and len(self._calls(marker)) < 2:
+                    time.sleep(0.2)
+            finally:
+                reader.stop()
+                reader.join(timeout=5)
+                os.environ["PATH"] = old_path
+            return self._calls(marker)
+
+    def test_restarts_when_journal_is_active_but_follower_is_silent(self):
+        calls = self._run_reader(newest_age_seconds=0)
+        self.assertGreaterEqual(len(calls), 2, calls)
+        self.assertIn("--after-cursor", calls[1])  # resumes from its cursor
+
+    def test_no_restart_when_the_journal_is_idle(self):
+        calls = self._run_reader(newest_age_seconds=3600, wait=4.0)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_config_parses_stall_seconds(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as fh:
+            fh.write("TELEGRAM_BOT_TOKEN=1:abc\nTELEGRAM_CHAT_ID=1\nSTALL_SECONDS=45\n")
+            path = fh.name
+        cfg = sn.Config.load(path, require_file=True)
+        self.assertEqual(cfg.stall_seconds, 45.0)
+        self.assertEqual(sn.Config().stall_seconds, 300.0)
 
 
 if __name__ == "__main__":

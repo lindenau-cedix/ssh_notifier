@@ -36,5 +36,11 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
+# The program logs to stderr. systemd's default for StandardError is
+# "inherit", which hands it to the manager's stderr - /dev/null on a normal
+# system - and leaves the service invisible in `journalctl -u ssh-notifier`.
+StandardOutput=journal
+StandardError=journal
+
 [Install]
 WantedBy=multi-user.target

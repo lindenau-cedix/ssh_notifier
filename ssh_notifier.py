@@ -62,6 +62,7 @@ ENV_MAP = {
     "JOURNAL_UNITS": "journal_units",
     "JOURNAL_IDENTIFIERS": "journal_identifiers",
     "SYSLOG_FILE": "syslog_file",
+    "STALL_SECONDS": "stall_seconds",
     "NOTIFY_SUCCESS": "notify_success",
     "NOTIFY_FAILURE": "notify_failure",
     "NOTIFY_NO_AUTH": "notify_no_auth",
@@ -150,6 +151,7 @@ class Config:
     journal_units: List[str] = field(default_factory=list)
     journal_identifiers: List[str] = field(default_factory=list)
     syslog_file: str = ""
+    stall_seconds: float = 300.0
     notify_success: bool = True
     notify_failure: bool = True
     notify_no_auth: bool = True
@@ -193,6 +195,7 @@ class Config:
         cfg.journal_units = as_list(raw.get("JOURNAL_UNITS"))
         cfg.journal_identifiers = as_list(raw.get("JOURNAL_IDENTIFIERS"))
         cfg.syslog_file = raw.get("SYSLOG_FILE", "").strip()
+        cfg.stall_seconds = as_float(raw.get("STALL_SECONDS"), cfg.stall_seconds)
         cfg.notify_success = as_bool(raw.get("NOTIFY_SUCCESS"), True)
         cfg.notify_failure = as_bool(raw.get("NOTIFY_FAILURE"), True)
         cfg.notify_no_auth = as_bool(raw.get("NOTIFY_NO_AUTH"), True)
@@ -962,16 +965,27 @@ class JournalReader(threading.Thread):
     """Follows sshd entries in the systemd journal, resuming from a cursor."""
 
     def __init__(self, units: List[str], out: "queue.Queue[LogEntry]",
-                 identifiers: Optional[List[str]] = None):
+                 identifiers: Optional[List[str]] = None,
+                 stall_seconds: float = 0.0):
         super().__init__(daemon=True, name="journal-reader")
         self.units = list(units or [])
         self.identifiers = list(identifiers or [])
         self.out = out
         self.cursor: Optional[str] = None
+        self.stall_seconds = float(stall_seconds or 0.0)
+        self.last_line_ts = time.time()
+        self._proc: Optional[subprocess.Popen] = None
+        self._stall_restart = False
         self._stop = threading.Event()
 
     def stop(self) -> None:
         self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()   # unblock the read loop, which waits for a line
+            except OSError:
+                pass
 
     def _base_cmd(self) -> List[str]:
         cmd = ["journalctl", "--no-pager", "--output=json"]
@@ -1006,6 +1020,56 @@ class JournalReader(threading.Thread):
             cmd.append("--after-cursor=" + self.cursor)
         return cmd
 
+    def _newest_entry_ts(self) -> Optional[float]:
+        """Timestamp of the newest entry this reader can see, None when unknown."""
+        cmd = self._base_cmd() + ["--lines=1"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("stall probe failed: %s", exc)
+            return None
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if data.get("__REALTIME_TIMESTAMP") or data.get("_SOURCE_REALTIME_TIMESTAMP"):
+                return _journal_ts(data)
+        return None
+
+    def _watchdog(self) -> None:
+        """Restart the follower when the journal moves on but we receive nothing.
+
+        journalctl --follow can go silent without exiting - after a journal file
+        rotation, for example. The process stays alive, prints no error and no new
+        entry ever arrives, so nothing in the normal restart path notices it.
+        """
+        if self.stall_seconds <= 0:
+            return
+        interval = max(1.0, min(self.stall_seconds / 2.0, 60.0))
+        while not self._stop.wait(interval):
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                continue
+            idle = time.time() - self.last_line_ts
+            if idle < self.stall_seconds:
+                continue
+            newest = self._newest_entry_ts()
+            if newest is None or (time.time() - newest) >= self.stall_seconds:
+                continue  # the journal itself is idle - there is nothing to read
+            LOG.warning(
+                "journal follower delivered nothing for %.0fs while the journal is active; restarting it",
+                idle,
+            )
+            self._stall_restart = True
+            self.last_line_ts = time.time()
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def _drain_stderr(self, proc: subprocess.Popen) -> None:
         try:
             for line in proc.stderr:
@@ -1020,6 +1084,8 @@ class JournalReader(threading.Thread):
             self.cursor = self._last_cursor()
         backoff = 1.0
         use_cursor = True
+        if self.stall_seconds > 0:
+            threading.Thread(target=self._watchdog, name="journal-watchdog", daemon=True).start()
         while not self._stop.is_set():
             cmd = self._build_cmd(use_cursor)
             LOG.debug("starting %s", " ".join(cmd))
@@ -1031,10 +1097,12 @@ class JournalReader(threading.Thread):
             except FileNotFoundError:
                 LOG.error("journalctl not found - install systemd or set SYSLOG_FILE")
                 return
+            self._proc = proc
             threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
             consumed = 0
             try:
                 for line in proc.stdout:
+                    self.last_line_ts = time.time()
                     if self._stop.is_set():
                         break
                     entry = parse_journal_line(line)
@@ -1059,8 +1127,15 @@ class JournalReader(threading.Thread):
                         proc.kill()
                     except Exception:
                         pass
+                self._proc = None
             if self._stop.is_set():
                 break
+            if self._stall_restart:
+                # watchdog-initiated: keep the cursor so nothing between the last
+                # consumed entry and now is lost
+                self._stall_restart = False
+                backoff = 1.0
+                continue
             if consumed:
                 backoff = 1.0
             if proc.returncode not in (0, None) and use_cursor and not consumed:
@@ -1207,7 +1282,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if cfg.syslog_file:
         reader = SyslogFileReader(cfg.syslog_file, entries)
     else:
-        reader = JournalReader(cfg.journal_units, entries, cfg.journal_identifiers)
+        reader = JournalReader(cfg.journal_units, entries, cfg.journal_identifiers, cfg.stall_seconds)
     reader.start()
     LOG.info(
         "watching %s as %s (dry_run=%s)",

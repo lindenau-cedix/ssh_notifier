@@ -117,6 +117,7 @@ except the first two.
 | `JOURNAL_UNITS` | empty | Optional `-u` filter, e.g. `sshd.service,ssh.service` |
 | `JOURNAL_IDENTIFIERS` | empty | Optional `-t` filter, e.g. `sshd,sshd-session` |
 | `SYSLOG_FILE` | empty | Tail a syslog file instead of the journal |
+| `STALL_SECONDS` | `300` | Restart the journal follower when it delivered nothing for this long while the journal is active (`0` disables) |
 | `NOTIFY_SUCCESS` | `true` | Notify successful logins |
 | `NOTIFY_FAILURE` | `true` | Notify failed authentications |
 | `NOTIFY_NO_AUTH` | `true` | Notify connections that never authenticated |
@@ -156,6 +157,9 @@ A successful startup logs `watching sshd events in the systemd journal` followed
   started in that chat (send it `/start`, or add it to the group).
 * `cannot reach Telegram API` - no egress / DNS.
 * `journalctl` permission errors - the service user must be in `systemd-journal`.
+* nothing at all while the service is still `active` and no error was logged -
+  the follower went silent; see `STALL_SECONDS` below. The watchdog restarts it
+  and logs `journal follower delivered nothing for ...`.
 
 ## Caveats
 
@@ -169,6 +173,11 @@ A successful startup logs `watching sshd events in the systemd journal` followed
   `FLOOD_MAX_ALERTS` individual alerts per `FLOOD_WINDOW_SECONDS`; everything else is
   summarized in one digest message with the top source IPs.
 * **Successful logins always get through** the flood guard.
+* **journalctl --follow can go silent without exiting.** After a journal file
+  rotation the process can stay alive, print nothing and never deliver another
+  entry - the service looks healthy and reports nothing. `STALL_SECONDS`
+  (default 300) notices that the journal is active while nothing is delivered,
+  restarts the follower and resumes from its cursor, so no entry is lost.
 
 ### Richer failure detail (optional)
 
